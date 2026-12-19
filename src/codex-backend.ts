@@ -2054,7 +2054,7 @@ async function forwardToCodexUntracked(
   retryPeer?: CodexRetryPeer,
   protectRouteLogin = false,
 ): Promise<boolean> {
-  void req;
+  // req: only its headers are read, for the compaction log line.
   const isAnthropic = shape === 'anthropic';
   // Reported exactly once, on every exit that answered the client. Without
   // this the proxy had no idea a codex request happened: no analytics row, no
@@ -2329,9 +2329,19 @@ async function forwardToCodexUntracked(
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
     // Claude Code asking for a summary: the backend's own compaction runs beside it.
-    const compactInput = nativeCompaction && Array.isArray(scrubbed.input) ? withoutCompactPrompt(scrubbed.input as unknown[]) : null;
-    if (compactInput) console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} input items`);
-    else if (nativeCompaction && Array.isArray(scrubbed.input)) {
+    // With CLAUDE_CODE_GATEWAY_HINT_HEADERS set, Claude Code names its request class on every request,
+    // `compaction` included, and that alone decides. Without it the prompt is the only sign there is.
+    const requestClass = req?.headers?.['x-claude-code-request-class'];
+    const hinted = requestClass !== undefined;
+    const compaction = requestClass === 'compaction';
+    const compactInput = nativeCompaction && Array.isArray(scrubbed.input) && (compaction || !hinted)
+      ? withoutCompactPrompt(scrubbed.input as unknown[])
+      : null;
+    if (compactInput) {
+      console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} input items (${hinted ? `x-claude-code-compaction=${String(req.headers['x-claude-code-compaction'] ?? '-')}` : 'by its prompt; no hint headers'})`);
+    } else if (nativeCompaction && compaction) {
+      console.error(`[dario] codex native compaction not used: a compaction request (${model}) whose prompt was not found; it gets the text summary only`);
+    } else if (nativeCompaction && !hinted && Array.isArray(scrubbed.input)) {
       const missed = missedCompactPrompt(scrubbed.input as unknown[]);
       if (missed) console.error(`[dario] codex native compaction not recognized (${model}): ${missed}`);
     }

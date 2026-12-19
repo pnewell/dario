@@ -68,10 +68,10 @@ function backend(text) {
   return { sent, fetchImpl };
 }
 
-async function forward(messages, b, stream = true) {
+async function forward(messages, b, stream = true, headers = {}) {
   const res = fakeRes();
   const body = { model: 'gpt-6-sol', max_tokens: 100, stream, messages };
-  await forwardToCodex({}, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', b.fetchImpl);
+  await forwardToCodex({ headers }, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', b.fetchImpl);
   return res.body;
 }
 
@@ -138,6 +138,16 @@ test('a failed native compaction leaves the summary as it was', async () => {
 
 test('an answer without a summary gets no marker', async () => {
   assert.equal(streamedText(await forward([...history, { role: 'user', content: PROMPT }], backend('no tags here'))), 'no tags here');
+});
+
+test('with hint headers, the request class decides: the prompt alone in a main request is not a compaction', async () => {
+  const main = backend(SUMMARY);
+  await forward([...history, { role: 'user', content: PROMPT }], main, true, { 'x-claude-code-request-class': 'main' });
+  assert.equal(main.sent.length, 1);
+  const compaction = backend(SUMMARY);
+  const wire = await forward([...history, { role: 'user', content: PROMPT }], compaction, true, { 'x-claude-code-request-class': 'compaction', 'x-claude-code-compaction': 'manual' });
+  assert.equal(compaction.sent.length, 2);
+  assert.match(streamedText(wire), /\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
 });
 
 test('an ordinary request is not a compaction request and is sent once', async () => {
