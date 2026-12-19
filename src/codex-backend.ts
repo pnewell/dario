@@ -49,6 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
+import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutCompactPrompt } from './codex-compaction.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -2139,6 +2140,12 @@ async function forwardToCodexUntracked(
   const upstreamBody = isAnthropic
     ? { ...anthropicToResponsesRequest(parsed as unknown as AnthropicRequest, model, effort ? { effort } : {}), stream: true }
     : chatCompletionsToResponses(parsed);
+  // A stored native compaction goes out in place of the summary that names it (src/codex-compaction.ts).
+  const nativeCompaction = isAnthropic && apiKeySeatBase(creds) === undefined && codexNativeCompactionFromEnv();
+  if (nativeCompaction) {
+    const body = upstreamBody as Record<string, unknown>;
+    body.input = await withStoredCompactions(body.input as unknown[]);
+  }
   const ownCacheKey = (upstreamBody as Record<string, unknown>).prompt_cache_key;
   const scrubbed = toCodexSupportedBody({
     ...(upstreamBody as Record<string, unknown>),
@@ -2321,6 +2328,14 @@ async function forwardToCodexUntracked(
     }
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
+    // Claude Code asking for a summary: the backend's own compaction runs beside it.
+    const compactInput = nativeCompaction && Array.isArray(scrubbed.input) ? withoutCompactPrompt(scrubbed.input as unknown[]) : null;
+    const native = compactInput ? startNativeCompaction(compactInput, (input) => fetchImpl(target, {
+      method: 'POST',
+      headers: buildCodexHeaders(activeCreds, requestHeaders),
+      body: JSON.stringify({ ...scrubbed, input }),
+      signal: abort.signal,
+    }), verbose) : null;
 
     // OpenAI shape: one stateful line-in/line-out translator (unchanged).
     // Anthropic shape: parse the typed Responses event stream, then map events
@@ -2352,7 +2367,8 @@ async function forwardToCodexUntracked(
           // guard must withhold to see the stream as unfinished.
           if (midstream && (anthropicFailed || isFailedResponse(r))) midstream.markUpstreamFailed();
         }
-        const produced = antTranslator!.push(ev);
+        const pushed = antTranslator!.push(ev);
+        const produced = native ? native.hold(pushed) : pushed;
         if (!clientWantsStream) antAssembler!.push(produced);
         for (const out of produced) {
           if (clientWantsStream) write(formatResponsesAnthropicSSE(out));
@@ -2439,8 +2455,9 @@ async function forwardToCodexUntracked(
     }
 
     if (isAnthropic) {
+      const closing = native ? await native.release(antTranslator!.end(), !upstreamFailed) : antTranslator!.end();
       if (clientWantsStream) {
-        for (const out of antTranslator!.end()) write(formatResponsesAnthropicSSE(out));
+        for (const out of closing) write(formatResponsesAnthropicSSE(out));
         finished = true;
         await endStream();
       } else {
@@ -2450,7 +2467,7 @@ async function forwardToCodexUntracked(
           ...securityHeaders,
           ...splitHeaders(),
         });
-        antAssembler!.push(antTranslator!.end());
+        antAssembler!.push(closing);
         finished = true;
         res.end(JSON.stringify(antAssembler!.message(model)));
       }
