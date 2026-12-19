@@ -11,7 +11,9 @@
  * models, so it is not tied to the seat or model that made it.
  *
  * With DARIO_CODEX_NATIVE_COMPACTION on, a Claude Code compaction served by a
- * ChatGPT seat does both. The text summary streams to Claude Code as before;
+ * ChatGPT seat does both. Claude Code says a request is one in its
+ * `x-claude-code-request-class` header, which it sends to a gateway only with
+ * CLAUDE_CODE_GATEWAY_HINT_HEADERS set. The text summary streams to Claude Code as before;
  * the native request runs beside it, and once both are back the items are
  * stored under ~/.dario/codex-compactions and a marker naming them ends the
  * summary. A later request whose summary carries the marker sends the stored
@@ -56,21 +58,9 @@ function partsOf(item: UserItem): Part[] {
   return Array.isArray(item.content) ? (item.content as Part[]) : [];
 }
 
-/**
- * A compaction request's input without the summary request Claude Code
- * appended to it, and that request's text. Claude Code adds it as the last
- * text of the last user message (it merges into a user turn that is already
- * last), so it is taken by position, not by its wording.
- */
-export function withoutSummaryRequest(input: readonly unknown[]): { input: unknown[]; removed: string } {
-  const last = input[input.length - 1];
-  if (!isUserItem(last)) return { input: [...input], removed: '' };
-  const parts = partsOf(last);
-  const at = parts.map((p) => typeof p.text === 'string').lastIndexOf(true);
-  if (at < 0) return { input: [...input], removed: '' };
-  const kept = parts.filter((_, i) => i !== at);
-  const rest = kept.length > 0 ? [...input.slice(0, -1), { ...last, content: kept }] : input.slice(0, -1);
-  return { input: rest, removed: parts[at].text as string };
+/** A compaction request's input without its last user message, the turn Claude Code added to ask for the summary. */
+export function withoutSummaryTurn(input: readonly unknown[]): unknown[] {
+  return isUserItem(input[input.length - 1]) ? input.slice(0, -1) : [...input];
 }
 
 /**
@@ -166,8 +156,8 @@ export async function withStoredCompactions(input: unknown[]): Promise<unknown[]
   return out;
 }
 
-/** The one `compaction` item of a streamed answer to a `compaction_trigger`, or null. */
-async function readCompactionItem(response: Response): Promise<unknown | null> {
+/** The one `compaction` item of a streamed answer to a `compaction_trigger`; anything else throws. */
+async function readCompactionItem(response: Response): Promise<unknown> {
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text().catch(() => '')).slice(0, 200)}`);
   const found: unknown[] = [];
   for (const line of (await response.text()).split('\n')) {
@@ -189,8 +179,8 @@ export interface NativeCompaction {
 }
 
 /**
- * Start the native compaction of `input` (the compaction request's input,
- * Claude Code's prompt taken out) with `send`, beside the text summary.
+ * Start the native compaction of `input` (the history, without Claude Code's
+ * summary turn) with `send`, beside the text summary.
  *
  * Claude Code reads the summary from the first text block of its last answer
  * that has one, so the marker has to go inside that block: the stop of a text

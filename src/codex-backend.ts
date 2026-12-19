@@ -49,7 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
-import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutSummaryRequest } from './codex-compaction.js';
+import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutSummaryTurn } from './codex-compaction.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -2328,15 +2328,14 @@ async function forwardToCodexUntracked(
     }
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
-    // Claude Code asking for a summary: the backend's own compaction runs beside it.
-    // Claude Code names a compaction request in a header when CLAUDE_CODE_GATEWAY_HINT_HEADERS is set,
-    // and that header alone decides: the request's wording is never read.
-    const compaction = nativeCompaction && req?.headers?.['x-claude-code-request-class'] === 'compaction' && Array.isArray(scrubbed.input);
-    const request = compaction ? withoutSummaryRequest(scrubbed.input as unknown[]) : null;
-    const compactInput = request?.input ?? null;
-    if (request) {
-      console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${request.input.length} input items, x-claude-code-compaction=${String(req.headers['x-claude-code-compaction'] ?? '-')}; summary request left out: ${JSON.stringify(request.removed.slice(0, 80))}`);
-    }
+    // Claude Code asking for a summary: the backend's own compaction runs beside it. Claude Code names a
+    // compaction request in a header when CLAUDE_CODE_GATEWAY_HINT_HEADERS is set, and that header alone
+    // decides; the request's wording is never read. The backend is sent what the Codex CLI sends: the
+    // history and a compaction_trigger, with no new message. So the last user message, the turn Claude
+    // Code added to ask for its summary, is left out.
+    const isCompaction = nativeCompaction && req?.headers?.['x-claude-code-request-class'] === 'compaction' && Array.isArray(scrubbed.input);
+    const compactInput = isCompaction ? withoutSummaryTurn(scrubbed.input as unknown[]) : null;
+    if (compactInput) console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} of ${(scrubbed.input as unknown[]).length} input items (${String(req.headers['x-claude-code-compaction'] ?? 'compaction')})`);
     const native = compactInput ? startNativeCompaction(compactInput, (input) => fetchImpl(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),

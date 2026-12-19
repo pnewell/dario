@@ -17,7 +17,7 @@ process.env.HOME = await mkdtemp(join(tmpdir(), 'dario-compaction-'));
 process.env.USERPROFILE = process.env.HOME;
 process.env.DARIO_CODEX_NATIVE_COMPACTION = '1';
 const { forwardToCodex } = await import('../dist/codex-backend.js');
-const { withoutSummaryRequest, retainedUserMessages } = await import('../dist/codex-compaction.js');
+const { retainedUserMessages } = await import('../dist/codex-compaction.js');
 
 const CREDS = { alias: 'test', accessToken: 'tok', idToken: undefined };
 const PROMPT = 'Summarize the conversation in <summary> tags.';
@@ -90,8 +90,8 @@ test('a compaction request runs the native compaction beside the summary and end
   assert.equal(b.sent.length, 2);
   const native = b.sent.find((s) => s.input.at(-1)?.type === 'compaction_trigger');
   assert.ok(native, 'one request ends in compaction_trigger');
-  assert.ok(!JSON.stringify(native.input).includes(PROMPT), 'the summary request is left out');
-  assert.ok(JSON.stringify(native.input).includes('and fix src/router.ts'), 'the rest of that user turn stays');
+  assert.deepEqual(native.input.slice(0, -1), b.sent.find((s) => s !== native).input.slice(0, -1), 'the history, without the summary turn');
+  assert.deepEqual(native.input.at(-1), { type: 'compaction_trigger' }, 'and nothing after the trigger');
   const text = streamedText(wire);
   assert.ok(text.startsWith(SUMMARY));
   assert.match(text, /\n\n\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
@@ -143,16 +143,6 @@ test('only the header makes a compaction request: the same request without it is
     assert.equal(streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, headers)), SUMMARY);
     assert.equal(b.sent.length, 1);
   }
-});
-
-test('the summary request is the last text of the last user message, whatever it says', () => {
-  const { input, removed } = withoutSummaryRequest([
-    { role: 'user', content: 'a' },
-    { role: 'user', content: [{ type: 'input_text', text: 'b' }, { type: 'input_image', image_url: 'x' }, { type: 'input_text', text: 'anything' }] },
-  ]);
-  assert.equal(removed, 'anything');
-  assert.deepEqual(input.at(-1).content, [{ type: 'input_text', text: 'b' }, { type: 'input_image', image_url: 'x' }]);
-  assert.deepEqual(withoutSummaryRequest([{ role: 'user', content: 'only' }]), { input: [], removed: 'only' });
 });
 
 test('retained user messages: newest first within the budget, without system reminders', () => {
