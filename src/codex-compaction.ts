@@ -27,9 +27,6 @@ import { durableWriteFile } from './durable-write.js';
 
 const COMPACTIONS_DIR = join(homedir(), '.dario', 'codex-compactions');
 
-/** The start of every Claude Code compaction prompt (2.1.x), the partial ones included. */
-const COMPACT_PROMPT = 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.';
-
 const MARKER_RE = /\[dario:codex-compaction:([0-9a-f-]{36})\]/;
 
 /** Codex keeps up to 64,000 tokens of user messages beside the item (RETAINED_MESSAGE_TOKEN_BUDGET), at four bytes a token. */
@@ -59,50 +56,21 @@ function partsOf(item: UserItem): Part[] {
   return Array.isArray(item.content) ? (item.content as Part[]) : [];
 }
 
-/** The last sentence of every one of those prompts. */
-const COMPACT_PROMPT_END = 'you will fail the task.';
-
 /**
- * `text` without the compaction prompt in it, or null when it has none. Claude
- * Code can fold its system reminders into the prompt's text block, so the
- * prompt is not always at the start of it.
+ * A compaction request's input without the summary request Claude Code
+ * appended to it, and that request's text. Claude Code adds it as the last
+ * text of the last user message (it merges into a user turn that is already
+ * last), so it is taken by position, not by its wording.
  */
-function cutCompactPrompt(text: unknown): string | null {
-  if (typeof text !== 'string') return null;
-  const at = text.indexOf(COMPACT_PROMPT);
-  if (at < 0 || !text.includes('<summary>', at)) return null;
-  const end = text.lastIndexOf(COMPACT_PROMPT_END);
-  return (text.slice(0, at) + (end > at ? text.slice(end + COMPACT_PROMPT_END.length) : '')).trim();
-}
-
-/**
- * A compaction request's input without Claude Code's summary prompt, or null
- * when the request is not one. The prompt is in a text part of the last user
- * message: Claude Code merges it into a user turn that is already last.
- */
-export function withoutCompactPrompt(input: readonly unknown[]): unknown[] | null {
+export function withoutSummaryRequest(input: readonly unknown[]): { input: unknown[]; removed: string } {
   const last = input[input.length - 1];
-  if (!isUserItem(last)) return null;
-  let found = false;
-  const kept: Part[] = [];
-  for (const p of partsOf(last)) {
-    const rest = cutCompactPrompt(p.text);
-    if (rest === null) { kept.push(p); continue; }
-    found = true;
-    if (rest) kept.push({ ...p, text: rest });
-  }
-  if (!found) return null;
-  return kept.length > 0 ? [...input.slice(0, -1), { ...last, content: kept }] : input.slice(0, -1);
-}
-
-/** Why a request that mentions a summary was not taken for a compaction, for the log; null when it was or does not. */
-export function missedCompactPrompt(input: readonly unknown[]): string | null {
-  const last = input[input.length - 1];
-  const texts = input.flatMap((item) => (isUserItem(item) ? partsOf(item).map((p) => p.text).filter((t): t is string => typeof t === 'string') : []));
-  const hit = [...texts].reverse().find((t) => t.includes('<summary>') && t.includes('TEXT ONLY'));
-  if (!hit) return null;
-  const type = isUserItem(last) ? 'user' : String((last as { type?: unknown; role?: unknown })?.type ?? (last as { role?: unknown })?.role);
-  return `last item ${type}; prompt-like text starts ${JSON.stringify(hit.slice(0, 120))}`;
+  if (!isUserItem(last)) return { input: [...input], removed: '' };
+  const parts = partsOf(last);
+  const at = parts.map((p) => typeof p.text === 'string').lastIndexOf(true);
+  if (at < 0) return { input: [...input], removed: '' };
+  const kept = parts.filter((_, i) => i !== at);
+  const rest = kept.length > 0 ? [...input.slice(0, -1), { ...last, content: kept }] : input.slice(0, -1);
+  return { input: rest, removed: parts[at].text as string };
 }
 
 /**
@@ -266,7 +234,7 @@ export function startNativeCompaction(
     },
     async release(closing, ok) {
       const rest = [...held.splice(0), ...closing];
-      const skip = !ok ? 'the summary request failed' : textIndex < 0 || !text.includes('</summary>') ? 'the answer has no </summary>' : null;
+      const skip = !ok ? 'the summary request failed' : textIndex < 0 ? 'the answer has no text' : null;
       if (skip) {
         console.error(`[dario] codex native compaction not used: ${skip}`);
         return rest;

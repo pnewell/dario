@@ -49,7 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
-import { codexNativeCompactionFromEnv, missedCompactPrompt, startNativeCompaction, withStoredCompactions, withoutCompactPrompt } from './codex-compaction.js';
+import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutSummaryRequest } from './codex-compaction.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -2329,21 +2329,13 @@ async function forwardToCodexUntracked(
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
     // Claude Code asking for a summary: the backend's own compaction runs beside it.
-    // With CLAUDE_CODE_GATEWAY_HINT_HEADERS set, Claude Code names its request class on every request,
-    // `compaction` included, and that alone decides. Without it the prompt is the only sign there is.
-    const requestClass = req?.headers?.['x-claude-code-request-class'];
-    const hinted = requestClass !== undefined;
-    const compaction = requestClass === 'compaction';
-    const compactInput = nativeCompaction && Array.isArray(scrubbed.input) && (compaction || !hinted)
-      ? withoutCompactPrompt(scrubbed.input as unknown[])
-      : null;
-    if (compactInput) {
-      console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} input items (${hinted ? `x-claude-code-compaction=${String(req.headers['x-claude-code-compaction'] ?? '-')}` : 'by its prompt; no hint headers'})`);
-    } else if (nativeCompaction && compaction) {
-      console.error(`[dario] codex native compaction not used: a compaction request (${model}) whose prompt was not found; it gets the text summary only`);
-    } else if (nativeCompaction && !hinted && Array.isArray(scrubbed.input)) {
-      const missed = missedCompactPrompt(scrubbed.input as unknown[]);
-      if (missed) console.error(`[dario] codex native compaction not recognized (${model}): ${missed}`);
+    // Claude Code names a compaction request in a header when CLAUDE_CODE_GATEWAY_HINT_HEADERS is set,
+    // and that header alone decides: the request's wording is never read.
+    const compaction = nativeCompaction && req?.headers?.['x-claude-code-request-class'] === 'compaction' && Array.isArray(scrubbed.input);
+    const request = compaction ? withoutSummaryRequest(scrubbed.input as unknown[]) : null;
+    const compactInput = request?.input ?? null;
+    if (request) {
+      console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${request.input.length} input items, x-claude-code-compaction=${String(req.headers['x-claude-code-compaction'] ?? '-')}; summary request left out: ${JSON.stringify(request.removed.slice(0, 80))}`);
     }
     const native = compactInput ? startNativeCompaction(compactInput, (input) => fetchImpl(target, {
       method: 'POST',

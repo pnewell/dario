@@ -17,10 +17,11 @@ process.env.HOME = await mkdtemp(join(tmpdir(), 'dario-compaction-'));
 process.env.USERPROFILE = process.env.HOME;
 process.env.DARIO_CODEX_NATIVE_COMPACTION = '1';
 const { forwardToCodex } = await import('../dist/codex-backend.js');
-const { withoutCompactPrompt, retainedUserMessages } = await import('../dist/codex-compaction.js');
+const { withoutSummaryRequest, retainedUserMessages } = await import('../dist/codex-compaction.js');
 
 const CREDS = { alias: 'test', accessToken: 'tok', idToken: undefined };
-const PROMPT = 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary... <summary>';
+const PROMPT = 'Summarize the conversation in <summary> tags.';
+const HINTS = { 'x-claude-code-request-class': 'compaction', 'x-claude-code-compaction': 'manual' };
 const SUMMARY = '<analysis>a</analysis>\n<summary>1. Primary Request: fix router</summary>';
 const COMPACTION = { type: 'compaction', id: 'cmp_1', encrypted_content: 'enc' };
 
@@ -85,11 +86,11 @@ const history = [
 
 test('a compaction request runs the native compaction beside the summary and ends the summary with its marker', async () => {
   const b = backend(SUMMARY);
-  const wire = await forward([...history, { role: 'user', content: [{ type: 'text', text: 'and fix src/router.ts' }, { type: 'text', text: PROMPT }] }], b);
+  const wire = await forward([...history, { role: 'user', content: [{ type: 'text', text: 'and fix src/router.ts' }, { type: 'text', text: PROMPT }] }], b, true, HINTS);
   assert.equal(b.sent.length, 2);
   const native = b.sent.find((s) => s.input.at(-1)?.type === 'compaction_trigger');
   assert.ok(native, 'one request ends in compaction_trigger');
-  assert.ok(!JSON.stringify(native.input).includes('CRITICAL: Respond with TEXT ONLY'), 'the summary prompt is taken out');
+  assert.ok(!JSON.stringify(native.input).includes(PROMPT), 'the summary request is left out');
   assert.ok(JSON.stringify(native.input).includes('and fix src/router.ts'), 'the rest of that user turn stays');
   const text = streamedText(wire);
   assert.ok(text.startsWith(SUMMARY));
@@ -98,7 +99,7 @@ test('a compaction request runs the native compaction beside the summary and end
 
 test('a later request sends the stored items in place of the summary that names them', async () => {
   const b = backend(SUMMARY);
-  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
+  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, HINTS)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
   const next = backend('ok');
   const summaryMessage = `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request: fix router\n\n${marker}\n\nContinue the conversation from where it left off.`;
   await forward([{ role: 'user', content: [{ type: 'text', text: summaryMessage }, { type: 'text', text: 'what is my secret word?' }] }], next);
@@ -110,7 +111,7 @@ test('a later request sends the stored items in place of the summary that names 
 
 test('a kept message the request already carries is not sent twice', async () => {
   const b = backend(SUMMARY);
-  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
+  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, HINTS)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
   const next = backend('ok');
   await forward([{ role: 'user', content: [{ type: 'text', text: 'My secret word is PELICAN-42.' }, { type: 'text', text: `Summary:\nx\n\n${marker}` }, { type: 'text', text: 'go on' }] }], next);
   assert.deepEqual(next.sent[0].input, [
@@ -121,7 +122,7 @@ test('a kept message the request already carries is not sent twice', async () =>
 });
 
 test('not streaming: the collapsed summary carries the marker too', async () => {
-  const msg = JSON.parse(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), false));
+  const msg = JSON.parse(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), false, HINTS));
   assert.match(msg.content.find((c) => c.type === 'text').text, /\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
 });
 
@@ -132,29 +133,26 @@ test('a failed native compaction leaves the summary as it was', async () => {
     : b.fetchImpl(url, init));
   const res = fakeRes();
   const body = { model: 'gpt-6-sol', max_tokens: 100, stream: true, messages: [...history, { role: 'user', content: PROMPT }] };
-  await forwardToCodex({}, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', fetchImpl);
+  await forwardToCodex({ headers: HINTS }, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', fetchImpl);
   assert.equal(streamedText(res.body), SUMMARY);
 });
 
-test('an answer without a summary gets no marker', async () => {
-  assert.equal(streamedText(await forward([...history, { role: 'user', content: PROMPT }], backend('no tags here'))), 'no tags here');
+test('only the header makes a compaction request: the same request without it is sent once', async () => {
+  for (const headers of [{}, { 'x-claude-code-request-class': 'main' }]) {
+    const b = backend(SUMMARY);
+    assert.equal(streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, headers)), SUMMARY);
+    assert.equal(b.sent.length, 1);
+  }
 });
 
-test('with hint headers, the request class decides: the prompt alone in a main request is not a compaction', async () => {
-  const main = backend(SUMMARY);
-  await forward([...history, { role: 'user', content: PROMPT }], main, true, { 'x-claude-code-request-class': 'main' });
-  assert.equal(main.sent.length, 1);
-  const compaction = backend(SUMMARY);
-  const wire = await forward([...history, { role: 'user', content: PROMPT }], compaction, true, { 'x-claude-code-request-class': 'compaction', 'x-claude-code-compaction': 'manual' });
-  assert.equal(compaction.sent.length, 2);
-  assert.match(streamedText(wire), /\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
-});
-
-test('an ordinary request is not a compaction request and is sent once', async () => {
-  const b = backend('hi');
-  await forward([{ role: 'user', content: 'hello' }], b);
-  assert.equal(b.sent.length, 1);
-  assert.equal(withoutCompactPrompt([{ role: 'user', content: 'hello' }]), null);
+test('the summary request is the last text of the last user message, whatever it says', () => {
+  const { input, removed } = withoutSummaryRequest([
+    { role: 'user', content: 'a' },
+    { role: 'user', content: [{ type: 'input_text', text: 'b' }, { type: 'input_image', image_url: 'x' }, { type: 'input_text', text: 'anything' }] },
+  ]);
+  assert.equal(removed, 'anything');
+  assert.deepEqual(input.at(-1).content, [{ type: 'input_text', text: 'b' }, { type: 'input_image', image_url: 'x' }]);
+  assert.deepEqual(withoutSummaryRequest([{ role: 'user', content: 'only' }]), { input: [], removed: 'only' });
 });
 
 test('retained user messages: newest first within the budget, without system reminders', () => {
