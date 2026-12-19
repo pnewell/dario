@@ -108,6 +108,18 @@ test('a later request sends the stored items in place of the summary that names 
   assert.deepEqual(input.at(-1), { role: 'user', content: [{ type: 'input_text', text: 'Continue the conversation from where it left off.' }, { type: 'input_text', text: 'what is my secret word?' }] });
 });
 
+test('a kept message the request already carries is not sent twice', async () => {
+  const b = backend(SUMMARY);
+  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
+  const next = backend('ok');
+  await forward([{ role: 'user', content: [{ type: 'text', text: 'My secret word is PELICAN-42.' }, { type: 'text', text: `Summary:\nx\n\n${marker}` }, { type: 'text', text: 'go on' }] }], next);
+  assert.deepEqual(next.sent[0].input, [
+    { role: 'user', content: [{ type: 'input_text', text: 'My secret word is PELICAN-42.' }] },
+    COMPACTION,
+    { role: 'user', content: [{ type: 'input_text', text: 'go on' }] },
+  ]);
+});
+
 test('not streaming: the collapsed summary carries the marker too', async () => {
   const msg = JSON.parse(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), false));
   assert.match(msg.content.find((c) => c.type === 'text').text, /\[dario:codex-compaction:[0-9a-f-]{36}\]$/);

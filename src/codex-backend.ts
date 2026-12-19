@@ -49,7 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
-import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutCompactPrompt } from './codex-compaction.js';
+import { codexNativeCompactionFromEnv, missedCompactPrompt, startNativeCompaction, withStoredCompactions, withoutCompactPrompt } from './codex-compaction.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -2330,6 +2330,11 @@ async function forwardToCodexUntracked(
     rememberTrace(traced);
     // Claude Code asking for a summary: the backend's own compaction runs beside it.
     const compactInput = nativeCompaction && Array.isArray(scrubbed.input) ? withoutCompactPrompt(scrubbed.input as unknown[]) : null;
+    if (compactInput) console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} input items`);
+    else if (nativeCompaction && Array.isArray(scrubbed.input)) {
+      const missed = missedCompactPrompt(scrubbed.input as unknown[]);
+      if (missed) console.error(`[dario] codex native compaction not recognized (${model}): ${missed}`);
+    }
     const native = compactInput ? startNativeCompaction(compactInput, (input) => fetchImpl(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),

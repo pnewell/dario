@@ -59,20 +59,50 @@ function partsOf(item: UserItem): Part[] {
   return Array.isArray(item.content) ? (item.content as Part[]) : [];
 }
 
-const isCompactPrompt = (text: unknown): boolean => typeof text === 'string' && text.trimStart().startsWith(COMPACT_PROMPT);
+/** The last sentence of every one of those prompts. */
+const COMPACT_PROMPT_END = 'you will fail the task.';
+
+/**
+ * `text` without the compaction prompt in it, or null when it has none. Claude
+ * Code can fold its system reminders into the prompt's text block, so the
+ * prompt is not always at the start of it.
+ */
+function cutCompactPrompt(text: unknown): string | null {
+  if (typeof text !== 'string') return null;
+  const at = text.indexOf(COMPACT_PROMPT);
+  if (at < 0 || !text.includes('<summary>', at)) return null;
+  const end = text.lastIndexOf(COMPACT_PROMPT_END);
+  return (text.slice(0, at) + (end > at ? text.slice(end + COMPACT_PROMPT_END.length) : '')).trim();
+}
 
 /**
  * A compaction request's input without Claude Code's summary prompt, or null
- * when the request is not one. The prompt is a text part of the last user
+ * when the request is not one. The prompt is in a text part of the last user
  * message: Claude Code merges it into a user turn that is already last.
  */
 export function withoutCompactPrompt(input: readonly unknown[]): unknown[] | null {
   const last = input[input.length - 1];
   if (!isUserItem(last)) return null;
-  const parts = partsOf(last);
-  const kept = parts.filter((p) => !isCompactPrompt(p.text));
-  if (kept.length === parts.length) return null;
+  let found = false;
+  const kept: Part[] = [];
+  for (const p of partsOf(last)) {
+    const rest = cutCompactPrompt(p.text);
+    if (rest === null) { kept.push(p); continue; }
+    found = true;
+    if (rest) kept.push({ ...p, text: rest });
+  }
+  if (!found) return null;
   return kept.length > 0 ? [...input.slice(0, -1), { ...last, content: kept }] : input.slice(0, -1);
+}
+
+/** Why a request that mentions a summary was not taken for a compaction, for the log; null when it was or does not. */
+export function missedCompactPrompt(input: readonly unknown[]): string | null {
+  const last = input[input.length - 1];
+  const texts = input.flatMap((item) => (isUserItem(item) ? partsOf(item).map((p) => p.text).filter((t): t is string => typeof t === 'string') : []));
+  const hit = [...texts].reverse().find((t) => t.includes('<summary>') && t.includes('TEXT ONLY'));
+  if (!hit) return null;
+  const type = isUserItem(last) ? 'user' : String((last as { type?: unknown; role?: unknown })?.type ?? (last as { role?: unknown })?.role);
+  return `last item ${type}; prompt-like text starts ${JSON.stringify(hit.slice(0, 120))}`;
 }
 
 /**
@@ -135,21 +165,34 @@ async function pruneCompactions(now = Date.now()): Promise<void> {
  * are missing stays as it is.
  */
 export async function withStoredCompactions(input: unknown[]): Promise<unknown[]> {
+  // Claude Code sends its context (environment, CLAUDE.md, memory) again after a compaction: a kept
+  // message the request already carries is not sent twice.
+  const present = new Set(input.flatMap((item) => (isUserItem(item) ? partsOf(item).map((p) => p.text) : [])));
+  const unsent = (item: unknown): unknown | null => {
+    if (!isUserItem(item)) return item;
+    const parts = partsOf(item).filter((p) => !present.has(p.text));
+    return parts.length > 0 ? { ...item, content: parts } : null;
+  };
   const out: unknown[] = [];
   for (const item of input) {
     const parts = isUserItem(item) ? partsOf(item) : [];
     const at = parts.findIndex((p) => typeof p.text === 'string' && MARKER_RE.test(p.text));
     const found = at < 0 ? null : MARKER_RE.exec(parts[at].text as string)!;
     const items = found ? await loadCompaction(found[1]) : null;
+    if (found && !items) console.error(`[dario] codex native compaction ${found[1]} not found; the text summary stays`);
     if (!found || !items) {
       out.push(item);
       continue;
     }
+    console.log(`[dario] codex native compaction ${found[1]} sent in place of the summary`);
     const tail = (parts[at].text as string).slice(found.index + found[0].length).trim();
     const before = parts.slice(0, at);
     const after = [...(tail ? [{ type: 'input_text', text: tail }] : []), ...parts.slice(at + 1)];
     if (before.length > 0) out.push({ role: 'user', content: before });
-    out.push(...items);
+    for (const kept of items) {
+      const item = unsent(kept);
+      if (item) out.push(item);
+    }
     if (after.length > 0) out.push({ role: 'user', content: after });
   }
   return out;
@@ -223,11 +266,16 @@ export function startNativeCompaction(
     },
     async release(closing, ok) {
       const rest = [...held.splice(0), ...closing];
-      if (!ok || textIndex < 0 || !text.includes('</summary>')) return rest;
+      const skip = !ok ? 'the summary request failed' : textIndex < 0 || !text.includes('</summary>') ? 'the answer has no </summary>' : null;
+      if (skip) {
+        console.error(`[dario] codex native compaction not used: ${skip}`);
+        return rest;
+      }
       let timer: NodeJS.Timeout | undefined;
-      const items = await Promise.race([pending, new Promise<null>((r) => { timer = setTimeout(() => r(null), WAIT_MS); })]);
+      const items = await Promise.race([pending, new Promise<'late'>((r) => { timer = setTimeout(() => r('late'), WAIT_MS); })]);
       clearTimeout(timer);
-      if (!items) return rest;
+      if (items === 'late') console.error(`[dario] codex native compaction not used: not back ${WAIT_MS / 1000}s after the summary`);
+      if (!items || items === 'late') return rest;
       try {
         const id = await storeCompaction(items);
         console.log(`[dario] codex native compaction ${id} stored; later turns send it in place of the summary`);
