@@ -11,31 +11,30 @@
  * models, so it is not tied to the seat or model that made it.
  *
  * With DARIO_CODEX_NATIVE_COMPACTION on, a Claude Code compaction served by a
- * ChatGPT seat does both. Claude Code says a request is one in its
- * `x-claude-code-request-class` header, which it sends to a gateway only with
- * CLAUDE_CODE_GATEWAY_HINT_HEADERS set. The text summary streams to Claude Code as before;
- * the native request runs beside it, and once both are back the items are
- * stored under ~/.dario/codex-compactions and a marker naming them ends the
- * summary. A later request whose summary carries the marker sends the stored
- * items in the summary's place. Anything that goes wrong leaves the text
- * summary as the model's context, as it was before.
+ * ChatGPT seat is only the backend's: Claude Code's summary request is never
+ * sent, so no text summary is written. Claude Code says a request is a
+ * compaction in its `x-claude-code-request-class` header, which it sends to a
+ * gateway only with CLAUDE_CODE_GATEWAY_HINT_HEADERS set. The item is stored
+ * under ~/.dario/codex-compactions and Claude Code is answered with a summary
+ * that only names it; a later request whose summary carries that marker sends
+ * the stored items in its place. A compaction the backend does not return is
+ * an error, and Claude Code keeps the conversation as it was.
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { ResponsesAnthropicStreamEvent } from './anthropic-responses-translate.js';
 import { durableWriteFile } from './durable-write.js';
 
 const COMPACTIONS_DIR = join(homedir(), '.dario', 'codex-compactions');
 
 const MARKER_RE = /\[dario:codex-compaction:([0-9a-f-]{36})\]/;
 
-/** Codex keeps up to 64,000 tokens of user messages beside the item (RETAINED_MESSAGE_TOKEN_BUDGET), at four bytes a token. */
-const RETAINED_BYTES = 64_000 * 4;
+/** Codex keeps up to 64,000 tokens of what the user typed beside the item (RETAINED_MESSAGE_TOKEN_BUDGET). */
+const RETAINED_TOKENS = 64_000;
 
-/** How long a finished summary waits for its native compaction before going without it. */
-const WAIT_MS = 60_000;
+/** codex-rs approx_token_count: four bytes a token, rounded up. */
+const tokenCount = (text: string): number => Math.ceil(Buffer.byteLength(text) / 4);
 
 /** A stored compaction older than this is deleted; a session resumed later falls back to its text summary. */
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -64,26 +63,88 @@ export function withoutSummaryTurn(input: readonly unknown[]): unknown[] {
 }
 
 /**
- * The user messages Codex keeps beside its compaction item: newest first while
- * they fit the budget, in their order, text only. Claude Code's system
- * reminders and earlier summaries are context it re-sends, not what the user said.
+ * What the user typed in Claude Code session `sessionId`, oldest first, or
+ * null when its transcript is not on this machine. A request cannot say: in it
+ * Claude Code's own context, reminders and notifications are user text like
+ * the rest. The transcript marks each typed message `origin.kind: "human"`.
+ * Only the conversation's active chain counts, so a rewound branch is not in
+ * it, and a compaction boundary is crossed by its logicalParentUuid.
  */
-export function retainedUserMessages(input: readonly unknown[]): UserItem[] {
+export async function typedUserMessages(
+  sessionId: string,
+  home: string = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'),
+): Promise<string[] | null> {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return null;
+  const projects = join(home, 'projects');
+  let raw: string | null = null;
+  for (const dir of await readdir(projects).catch(() => [] as string[])) {
+    raw = await readFile(join(projects, dir, `${sessionId}.jsonl`), 'utf-8').catch(() => null);
+    if (raw !== null) break;
+  }
+  if (raw === null) return null;
+  type Entry = { uuid?: string; parentUuid?: string | null; logicalParentUuid?: string | null; type?: string; origin?: { kind?: string }; message?: { content?: unknown } };
+  const byId = new Map<string, Entry>();
+  let leaf: Entry | undefined;
+  for (const line of raw.split('\n')) {
+    try {
+      const entry = JSON.parse(line) as Entry;
+      if (entry.uuid) { byId.set(entry.uuid, entry); leaf = entry; }
+    } catch { /* a partial last line */ }
+  }
+  const typed: string[] = [];
+  for (let entry = leaf, steps = 0; entry && steps < byId.size; steps++) {
+    if (entry.type === 'user' && entry.origin?.kind === 'human') {
+      const content = entry.message?.content;
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => String(b.text)).join('\n') : '';
+      if (text) typed.push(text);
+    }
+    const parent = entry.parentUuid ?? entry.logicalParentUuid;
+    entry = parent ? byId.get(parent) : undefined;
+  }
+  return typed.reverse();
+}
+
+/**
+ * The typed messages Codex keeps beside its compaction item (codex-rs
+ * select_retained_items): newest first while they fit the budget, the one that
+ * crosses it cut in the middle, in their order.
+ */
+export function retainedUserMessages(typed: readonly string[]): UserItem[] {
   const kept: UserItem[] = [];
-  let room = RETAINED_BYTES;
-  for (let i = input.length - 1; i >= 0; i--) {
-    const item = input[i];
-    if (!isUserItem(item)) continue;
-    const parts = partsOf(item).filter((p): p is { type: 'input_text'; text: string } =>
-      p.type === 'input_text' && typeof p.text === 'string'
-      && !p.text.trimStart().startsWith('<system-reminder>') && !MARKER_RE.test(p.text));
-    if (parts.length === 0) continue;
-    const size = parts.reduce((n, p) => n + Buffer.byteLength(p.text), 0);
-    if (size > room) break;
-    room -= size;
-    kept.unshift({ role: 'user', content: parts });
+  let room = RETAINED_TOKENS;
+  for (let i = typed.length - 1; i >= 0 && room > 0; i--) {
+    let text = typed[i];
+    const tokens = tokenCount(text);
+    if (tokens > room) {
+      const half = Math.floor((room * 4) / 2);
+      text = `${text.slice(0, half)}…${tokens - room} tokens truncated…${text.slice(-half)}`;
+      room = 0;
+    } else {
+      room -= tokens;
+    }
+    kept.unshift({ role: 'user', content: [{ type: 'input_text', text }] });
   }
   return kept;
+}
+
+/**
+ * The metadata the Codex CLI sends with a compaction, in the x-codex-turn-metadata
+ * header and in client_metadata. `kind` is Claude Code's x-claude-code-compaction.
+ */
+export function codexCompactionMetadata(kind: string): string {
+  const manual = kind === 'manual';
+  return JSON.stringify({
+    request_kind: 'compaction',
+    compaction: {
+      trigger: manual ? 'manual' : 'auto',
+      reason: manual ? 'user_requested' : 'context_limit',
+      implementation: 'responses_compaction_v2',
+      phase: manual ? 'standalone_turn' : 'pre_turn',
+      strategy: 'memento',
+    },
+  });
 }
 
 const loaded = new Map<string, unknown[] | null>();
@@ -156,93 +217,33 @@ export async function withStoredCompactions(input: unknown[]): Promise<unknown[]
   return out;
 }
 
-/** The one `compaction` item of a streamed answer to a `compaction_trigger`; anything else throws. */
-async function readCompactionItem(response: Response): Promise<unknown> {
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text().catch(() => '')).slice(0, 200)}`);
+/**
+ * Store the compaction a `compaction_trigger` request streamed back, beside the
+ * typed messages Codex keeps (null when they are not known: nothing is kept).
+ * Returns its id, the response's usage and how many messages it kept. Like the Codex CLI, it needs
+ * response.completed and exactly one compaction item; anything else throws.
+ */
+export async function storeNativeCompaction(typed: readonly string[] | null, response: Response): Promise<{ id: string; usage: unknown; kept: number }> {
   const found: unknown[] = [];
+  let completed: { usage?: unknown } | null = null;
   for (const line of (await response.text()).split('\n')) {
     if (!line.startsWith('data: ')) continue;
-    try {
-      const ev = JSON.parse(line.slice(6)) as { type?: string; item?: { type?: string } };
-      if (ev.type === 'response.output_item.done' && ev.item?.type === 'compaction') found.push(ev.item);
-    } catch { /* keep-alive or a partial line */ }
+    let ev: { type?: string; item?: { type?: string }; response?: { usage?: unknown; error?: { message?: string } } };
+    try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+    if (ev.type === 'response.output_item.done' && ev.item?.type === 'compaction') found.push(ev.item);
+    if (ev.type === 'response.completed') completed = ev.response ?? {};
+    if (ev.type === 'response.failed' || ev.type === 'response.incomplete' || ev.type === 'error') {
+      throw new Error(`${ev.type}${ev.response?.error?.message ? `: ${ev.response.error.message}` : ''}`);
+    }
   }
+  if (!completed) throw new Error('the stream ended before response.completed');
   if (found.length !== 1) throw new Error(`expected one compaction item, got ${found.length}`);
-  return found[0];
+  const kept = retainedUserMessages(typed ?? []);
+  const id = await storeCompaction([...kept, found[0]]);
+  return { id, usage: completed.usage ?? null, kept: kept.length };
 }
 
-export interface NativeCompaction {
-  /** The events to send now. From the end of a text block on, they wait for release(). */
-  hold(events: ResponsesAnthropicStreamEvent[]): ResponsesAnthropicStreamEvent[];
-  /** The held events and `closing`, the summary's text ending in the marker when the compaction came back. */
-  release(closing: ResponsesAnthropicStreamEvent[], ok: boolean): Promise<ResponsesAnthropicStreamEvent[]>;
-}
-
-/**
- * Start the native compaction of `input` (the history, without Claude Code's
- * summary turn) with `send`, beside the text summary.
- *
- * Claude Code reads the summary from the first text block of its last answer
- * that has one, so the marker has to go inside that block: the stop of a text
- * block is held until the stream shows whether anything follows it.
- */
-export function startNativeCompaction(
-  input: unknown[],
-  send: (body: unknown[]) => Promise<Response>,
-  verbose: boolean,
-): NativeCompaction {
-  const pending = send([...input, { type: 'compaction_trigger' }])
-    .then(readCompactionItem)
-    .then((item) => [...retainedUserMessages(input), item])
-    .catch((err: unknown) => {
-      console.error(`[dario] codex native compaction failed, keeping the text summary: ${err instanceof Error ? err.message : String(err)}`);
-      return null;
-    });
-  let textIndex = -1;
-  let text = '';
-  const held: ResponsesAnthropicStreamEvent[] = [];
-  return {
-    hold(events) {
-      const now: ResponsesAnthropicStreamEvent[] = [];
-      for (const e of events) {
-        if (held.length > 0) {
-          if (e.type !== 'content_block_start') { held.push(e); continue; }
-          now.push(...held.splice(0)); // more content after the text: it did not end the answer
-        }
-        if (e.type === 'content_block_start') {
-          textIndex = e.content_block.type === 'text' ? e.index : -1;
-          text = '';
-        } else if (e.type === 'content_block_delta' && e.index === textIndex && e.delta.type === 'text_delta') {
-          text += e.delta.text;
-        } else if (e.type === 'content_block_stop' && e.index === textIndex) {
-          held.push(e);
-          continue;
-        }
-        now.push(e);
-      }
-      return now;
-    },
-    async release(closing, ok) {
-      const rest = [...held.splice(0), ...closing];
-      const skip = !ok ? 'the summary request failed' : textIndex < 0 ? 'the answer has no text' : null;
-      if (skip) {
-        console.error(`[dario] codex native compaction not used: ${skip}`);
-        return rest;
-      }
-      let timer: NodeJS.Timeout | undefined;
-      const items = await Promise.race([pending, new Promise<'late'>((r) => { timer = setTimeout(() => r('late'), WAIT_MS); })]);
-      clearTimeout(timer);
-      if (items === 'late') console.error(`[dario] codex native compaction not used: not back ${WAIT_MS / 1000}s after the summary`);
-      if (!items || items === 'late') return rest;
-      try {
-        const id = await storeCompaction(items);
-        console.log(`[dario] codex native compaction ${id} stored; later turns send it in place of the summary`);
-        if (verbose) console.log(`[dario] codex native compaction ${id}: ${items.length - 1} user message(s) kept beside the item`);
-        return [{ type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text: `\n\n[dario:codex-compaction:${id}]` } }, ...rest];
-      } catch (err) {
-        console.error(`[dario] codex native compaction could not be stored, keeping the text summary: ${err instanceof Error ? err.message : String(err)}`);
-        return rest;
-      }
-    },
-  };
+/** What Claude Code keeps as the summary of a native compaction: a note, and the marker later turns replace it by. */
+export function nativeCompactionSummary(id: string): string {
+  return `<summary>\nCompacted by the Codex backend; dario sends that compaction in place of this summary.\n\n[dario:codex-compaction:${id}]\n</summary>`;
 }

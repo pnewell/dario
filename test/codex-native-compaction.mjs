@@ -1,14 +1,15 @@
 // Native Codex compaction for Claude Code (src/codex-compaction.ts).
 //
-// A Claude Code compaction served by a ChatGPT seat sends the backend a second request ending in
-// `compaction_trigger`, ends the text summary with a marker naming the stored item, and a later
-// request whose summary carries the marker sends the item in the summary's place.
+// A Claude Code compaction served by a ChatGPT seat is the backend's alone, as the Codex CLI does it:
+// the history and a `compaction_trigger`, never Claude Code's summary request. Claude Code is answered
+// with a summary that only names the stored item, and a later request whose summary carries that
+// marker sends the item in its place, after the messages the user typed.
 //
 // (Build first: imports the compiled ../dist/*.js, like every sibling.)
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,13 +17,15 @@ import { join } from 'node:path';
 process.env.HOME = await mkdtemp(join(tmpdir(), 'dario-compaction-'));
 process.env.USERPROFILE = process.env.HOME;
 process.env.DARIO_CODEX_NATIVE_COMPACTION = '1';
+process.env.CLAUDE_CONFIG_DIR = join(process.env.HOME, '.claude');
 const { forwardToCodex } = await import('../dist/codex-backend.js');
-const { retainedUserMessages } = await import('../dist/codex-compaction.js');
+const { retainedUserMessages, typedUserMessages } = await import('../dist/codex-compaction.js');
 
 const CREDS = { alias: 'test', accessToken: 'tok', idToken: undefined };
 const PROMPT = 'Summarize the conversation in <summary> tags.';
-const HINTS = { 'x-claude-code-request-class': 'compaction', 'x-claude-code-compaction': 'manual' };
-const SUMMARY = '<analysis>a</analysis>\n<summary>1. Primary Request: fix router</summary>';
+const SESSION = '0f0f0f0f-1111-2222-3333-444444444444';
+const HINTS = { 'x-claude-code-request-class': 'compaction', 'x-claude-code-compaction': 'manual', 'x-claude-code-session-id': SESSION };
+const SUMMARY = '<summary>1. Primary Request: fix router</summary>';
 const COMPACTION = { type: 'compaction', id: 'cmp_1', encrypted_content: 'enc' };
 
 function fakeRes() {
@@ -63,7 +66,7 @@ function backend(text) {
   const sent = [];
   const fetchImpl = async (_url, init) => {
     const body = JSON.parse(init.body);
-    sent.push(body);
+    sent.push({ ...body, headers: init.headers });
     return sse(body.input.at(-1)?.type === 'compaction_trigger' ? compactionAnswer : textAnswer(text));
   };
   return { sent, fetchImpl };
@@ -78,63 +81,110 @@ async function forward(messages, b, stream = true, headers = {}) {
 
 const streamedText = (wire) => wire.split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
   .filter((e) => e.type === 'content_block_delta' && e.delta.type === 'text_delta').map((e) => e.delta.text).join('');
+const markerOf = (wire) => streamedText(wire).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
 
 const history = [
   { role: 'user', content: 'My secret word is PELICAN-42.' },
   { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
 ];
 
-test('a compaction request runs the native compaction beside the summary and ends the summary with its marker', async () => {
-  const b = backend(SUMMARY);
-  const wire = await forward([...history, { role: 'user', content: [{ type: 'text', text: 'and fix src/router.ts' }, { type: 'text', text: PROMPT }] }], b, true, HINTS);
-  assert.equal(b.sent.length, 2);
-  const native = b.sent.find((s) => s.input.at(-1)?.type === 'compaction_trigger');
-  assert.ok(native, 'one request ends in compaction_trigger');
-  assert.deepEqual(native.input.slice(0, -1), b.sent.find((s) => s !== native).input.slice(0, -1), 'the history, without the summary turn');
-  assert.deepEqual(native.input.at(-1), { type: 'compaction_trigger' }, 'and nothing after the trigger');
-  const text = streamedText(wire);
-  assert.ok(text.startsWith(SUMMARY));
-  assert.match(text, /\n\n\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
+// The session's transcript: two typed messages on the active chain, a reminder Claude Code added,
+// and a typed message on a branch the user rewound.
+const entry = (uuid, parentUuid, fields) => JSON.stringify({ uuid, parentUuid, sessionId: SESSION, ...fields });
+await mkdir(join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-project'), { recursive: true });
+await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-project', `${SESSION}.jsonl`), [
+  entry('u1', null, { type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'My secret word is PELICAN-42.' } }),
+  entry('a1', 'u1', { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] } }),
+  entry('u3', 'a1', { type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'a message the user rewound' } }),
+  entry('u2', 'a1', { type: 'user', isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Concise output style is active.' }] } }),
+  entry('u4', 'u2', { type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: [{ type: 'text', text: 'and fix src/router.ts' }] } }),
+  JSON.stringify({ type: 'last-prompt', sessionId: SESSION }),
+].join('\n'));
+
+test('the typed messages are the ones the transcript marks human, on the active chain', async () => {
+  assert.deepEqual(await typedUserMessages(SESSION), ['My secret word is PELICAN-42.', 'and fix src/router.ts']);
+  assert.equal(await typedUserMessages('11111111-2222-3333-4444-555555555555'), null);
 });
 
-test('a later request sends the stored items in place of the summary that names them', async () => {
+test('a compaction request is only the backend\'s: the history and a trigger, with the Codex CLI\'s metadata', async () => {
   const b = backend(SUMMARY);
-  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, HINTS)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
+  const messages = [...history, { role: 'user', content: [{ type: 'text', text: 'and fix src/router.ts' }, { type: 'text', text: PROMPT }] }];
+  const wire = await forward(messages, b, true, HINTS);
+  assert.equal(b.sent.length, 1, 'one request, the compaction');
+  const plain = backend('x');
+  await forward(messages, plain);
+  assert.deepEqual(b.sent[0].input, [...plain.sent[0].input.slice(0, -1), { type: 'compaction_trigger' }], 'the history, without the summary turn, then the trigger');
+  const metadata = JSON.parse(b.sent[0].headers['x-codex-turn-metadata']);
+  assert.deepEqual(metadata, { request_kind: 'compaction', compaction: { trigger: 'manual', reason: 'user_requested', implementation: 'responses_compaction_v2', phase: 'standalone_turn', strategy: 'memento' } });
+  assert.equal(b.sent[0].client_metadata['x-codex-turn-metadata'], b.sent[0].headers['x-codex-turn-metadata']);
+  assert.equal(b.sent[0].headers['x-codex-beta-features'], 'remote_compaction_v2');
+  assert.match(streamedText(wire), /^<summary>\n.*\n\n\[dario:codex-compaction:[0-9a-f-]{36}\]\n<\/summary>$/s);
+});
+
+test('a later request sends the typed messages and the item in place of the summary that names them', async () => {
+  const marker = markerOf(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), true, HINTS));
   const next = backend('ok');
-  const summaryMessage = `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n1. Primary Request: fix router\n\n${marker}\n\nContinue the conversation from where it left off.`;
+  const summaryMessage = `This session is being continued from a previous conversation that ran out of context.\n\nSummary:\nCompacted.\n\n${marker}\n\nContinue the conversation from where it left off.`;
   await forward([{ role: 'user', content: [{ type: 'text', text: summaryMessage }, { type: 'text', text: 'what is my secret word?' }] }], next);
-  const input = next.sent[0].input;
-  assert.deepEqual(input.at(-2), COMPACTION);
-  assert.deepEqual(input.slice(0, -2), [{ role: 'user', content: [{ type: 'input_text', text: 'My secret word is PELICAN-42.' }] }]);
-  assert.deepEqual(input.at(-1), { role: 'user', content: [{ type: 'input_text', text: 'Continue the conversation from where it left off.' }, { type: 'input_text', text: 'what is my secret word?' }] });
+  assert.deepEqual(next.sent[0].input, [
+    { role: 'user', content: [{ type: 'input_text', text: 'My secret word is PELICAN-42.' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'and fix src/router.ts' }] },
+    COMPACTION,
+    { role: 'user', content: [{ type: 'input_text', text: 'Continue the conversation from where it left off.' }, { type: 'input_text', text: 'what is my secret word?' }] },
+  ]);
 });
 
-test('a kept message the request already carries is not sent twice', async () => {
-  const b = backend(SUMMARY);
-  const marker = streamedText(await forward([...history, { role: 'user', content: PROMPT }], b, true, HINTS)).match(/\[dario:codex-compaction:[^\]]+\]/)[0];
+test('a typed message the request already carries is not sent twice', async () => {
+  const marker = markerOf(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), true, HINTS));
   const next = backend('ok');
-  await forward([{ role: 'user', content: [{ type: 'text', text: 'My secret word is PELICAN-42.' }, { type: 'text', text: `Summary:\nx\n\n${marker}` }, { type: 'text', text: 'go on' }] }], next);
+  await forward([{ role: 'user', content: [{ type: 'text', text: `Summary:\nx\n\n${marker}` }, { type: 'text', text: 'and fix src/router.ts' }] }], next);
   assert.deepEqual(next.sent[0].input, [
     { role: 'user', content: [{ type: 'input_text', text: 'My secret word is PELICAN-42.' }] },
     COMPACTION,
-    { role: 'user', content: [{ type: 'input_text', text: 'go on' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'and fix src/router.ts' }] },
   ]);
+});
+
+test('without the session\'s transcript the compaction still runs, with nothing kept beside the item', async () => {
+  const marker = markerOf(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), true, { ...HINTS, 'x-claude-code-session-id': 'none' }));
+  const next = backend('ok');
+  await forward([{ role: 'user', content: [{ type: 'text', text: `Summary:\nx\n\n${marker}` }, { type: 'text', text: 'go on' }] }], next);
+  assert.deepEqual(next.sent[0].input, [COMPACTION, { role: 'user', content: [{ type: 'input_text', text: 'go on' }] }]);
 });
 
 test('not streaming: the collapsed summary carries the marker too', async () => {
   const msg = JSON.parse(await forward([...history, { role: 'user', content: PROMPT }], backend(SUMMARY), false, HINTS));
-  assert.match(msg.content.find((c) => c.type === 'text').text, /\[dario:codex-compaction:[0-9a-f-]{36}\]$/);
+  assert.match(msg.content.find((c) => c.type === 'text').text, /\[dario:codex-compaction:[0-9a-f-]{36}\]\n<\/summary>$/);
 });
 
-test('a failed native compaction leaves the summary as it was', async () => {
+test('a server error is tried once more, as the Codex CLI retries', async () => {
   const b = backend(SUMMARY);
-  const fetchImpl = async (url, init) => (JSON.parse(init.body).input.at(-1)?.type === 'compaction_trigger'
-    ? { ok: false, status: 400, text: async () => '{"detail":"nope"}' }
-    : b.fetchImpl(url, init));
+  let calls = 0;
+  const fetchImpl = async (url, init) => (++calls === 1 ? { ok: false, status: 502, text: async () => '' } : b.fetchImpl(url, init));
   const res = fakeRes();
   const body = { model: 'gpt-6-sol', max_tokens: 100, stream: true, messages: [...history, { role: 'user', content: PROMPT }] };
   await forwardToCodex({ headers: HINTS }, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', fetchImpl);
-  assert.equal(streamedText(res.body), SUMMARY);
+  assert.equal(calls, 2);
+  assert.match(streamedText(res.body), /\[dario:codex-compaction:/);
+});
+
+test('a compaction the backend does not return is an error, never a text summary', async () => {
+  const sent = [];
+  const fetchImpl = async (_url, init) => { sent.push(JSON.parse(init.body)); return { ok: false, status: 400, text: async () => '{"detail":"nope"}' }; };
+  const res = fakeRes();
+  const body = { model: 'gpt-6-sol', max_tokens: 100, stream: true, messages: [...history, { role: 'user', content: PROMPT }] };
+  await forwardToCodex({ headers: HINTS }, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', fetchImpl);
+  assert.equal(sent.length, 1);
+  assert.equal(streamedText(res.body), '');
+  assert.match(res.body, /Codex compaction failed: HTTP 400/);
+});
+
+test('a stream without response.completed is an error too', async () => {
+  const fetchImpl = async () => sse([created, { type: 'response.output_item.done', output_index: 0, item: COMPACTION }]);
+  const res = fakeRes();
+  const body = { model: 'gpt-6-sol', max_tokens: 100, stream: true, messages: [...history, { role: 'user', content: PROMPT }] };
+  await forwardToCodex({ headers: HINTS }, res, Buffer.from(JSON.stringify(body)), CREDS, '*', {}, 5000, false, 'anthropic', fetchImpl);
+  assert.match(res.body, /Codex compaction failed: the stream ended before response.completed/);
 });
 
 test('only the header makes a compaction request: the same request without it is sent once', async () => {
@@ -145,13 +195,11 @@ test('only the header makes a compaction request: the same request without it is
   }
 });
 
-test('retained user messages: newest first within the budget, without system reminders', () => {
+test('kept messages: newest first within 64,000 tokens, the one that crosses it cut in the middle', () => {
   const big = 'x'.repeat(200_000);
-  const kept = retainedUserMessages([
-    { role: 'user', content: big },
-    { role: 'user', content: [{ type: 'input_text', text: '<system-reminder>ctx</system-reminder>' }, { type: 'input_text', text: big }] },
-    { type: 'function_call_output', call_id: 'c', output: 'out' },
-    { role: 'user', content: 'last' },
-  ]);
-  assert.deepEqual(kept.map((k) => k.content.map((p) => p.text.length)), [[200_000], [4]]);
+  const kept = retainedUserMessages([big, big, big, 'last']);
+  assert.equal(kept.length, 3, 'the oldest does not fit at all');
+  assert.equal(kept[2].content[0].text, 'last');
+  assert.equal(kept[1].content[0].text, big);
+  assert.match(kept[0].content[0].text, /^x{27998}…36001 tokens truncated…x{27998}$/);
 });

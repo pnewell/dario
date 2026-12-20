@@ -49,7 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
-import { codexNativeCompactionFromEnv, startNativeCompaction, withStoredCompactions, withoutSummaryTurn } from './codex-compaction.js';
+import { codexCompactionMetadata, codexNativeCompactionFromEnv, nativeCompactionSummary, storeNativeCompaction, typedUserMessages, withStoredCompactions, withoutSummaryTurn } from './codex-compaction.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -2054,7 +2054,6 @@ async function forwardToCodexUntracked(
   retryPeer?: CodexRetryPeer,
   protectRouteLogin = false,
 ): Promise<boolean> {
-  // req: only its headers are read, for the compaction log line.
   const isAnthropic = shape === 'anthropic';
   // Reported exactly once, on every exit that answered the client. Without
   // this the proxy had no idea a codex request happened: no analytics row, no
@@ -2140,12 +2139,14 @@ async function forwardToCodexUntracked(
   const upstreamBody = isAnthropic
     ? { ...anthropicToResponsesRequest(parsed as unknown as AnthropicRequest, model, effort ? { effort } : {}), stream: true }
     : chatCompletionsToResponses(parsed);
-  // A stored native compaction goes out in place of the summary that names it (src/codex-compaction.ts).
-  const nativeCompaction = isAnthropic && apiKeySeatBase(creds) === undefined && codexNativeCompactionFromEnv();
-  if (nativeCompaction) {
+  // A stored native compaction goes out in place of the summary that names it (src/codex-compaction.ts),
+  // whether or not new ones are made: a conversation compacted that way has nothing else to go on.
+  const subscriptionSeat = isAnthropic && apiKeySeatBase(creds) === undefined;
+  if (subscriptionSeat) {
     const body = upstreamBody as Record<string, unknown>;
     body.input = await withStoredCompactions(body.input as unknown[]);
   }
+  const nativeCompaction = subscriptionSeat && codexNativeCompactionFromEnv();
   const ownCacheKey = (upstreamBody as Record<string, unknown>).prompt_cache_key;
   const scrubbed = toCodexSupportedBody({
     ...(upstreamBody as Record<string, unknown>),
@@ -2238,6 +2239,95 @@ async function forwardToCodexUntracked(
       report(clientGone ? 499 : 400, null, clientWantsStream, model);
     });
     if (await refuseOtherLogin?.(activeCreds)) return true;
+    // A Claude Code compaction is the backend's alone, as the Codex CLI does it: the history and a
+    // compaction_trigger go out, Claude Code's summary request never does, so no text summary is written.
+    // Claude Code names the request in a header when CLAUDE_CODE_GATEWAY_HINT_HEADERS is set; its wording
+    // is never read. The turn it added to ask for the summary, its last user message, is left out. A
+    // compaction the backend does not return is an error with no failover: Claude Code keeps the
+    // conversation as it was (src/codex-compaction.ts).
+    if (nativeCompaction && req?.headers?.['x-claude-code-request-class'] === 'compaction' && Array.isArray(scrubbed.input)) {
+      const history = withoutSummaryTurn(scrubbed.input as unknown[]);
+      console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${history.length} of ${(scrubbed.input as unknown[]).length} input items (${String(req.headers['x-claude-code-compaction'] ?? 'compaction')})`);
+      const put = (chunk: string): void => { if (!clientGone) res.write(chunk); };
+      const fail = (status: number, detail: string): boolean => {
+        console.error(`[dario] codex native compaction failed: ${detail}`);
+        finished = true;
+        if (!clientGone && res.headersSent) {
+          put(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: `Codex compaction failed: ${detail}` } })}\n\n`);
+          res.end();
+        } else if (!clientGone) {
+          res.writeHead(status, { 'Content-Type': 'application/json', ...securityHeaders, ...splitHeaders() });
+          res.end(errBody(`Codex compaction failed: ${detail}`, { account: activeCreds.alias }));
+        }
+        report(clientGone ? 499 : status, null, clientWantsStream, model);
+        return true;
+      };
+      try {
+        // What the Codex CLI sends with a compaction, and the typed messages it keeps, which only the
+        // session's transcript can tell apart from Claude Code's own user text.
+        const metadata = codexCompactionMetadata(String(req.headers['x-claude-code-compaction'] ?? 'auto'));
+        const typed = await typedUserMessages(String(req.headers['x-claude-code-session-id'] ?? ''));
+        if (!typed) console.error(`[dario] codex native compaction: no transcript for session ${String(req.headers['x-claude-code-session-id'] ?? '-')}; nothing kept beside the item`);
+        const body = JSON.stringify({ ...scrubbed, input: [...history, { type: 'compaction_trigger' }], client_metadata: { 'x-codex-turn-metadata': metadata } });
+        const send = (who: CodexAccountCredentials): Promise<Response> => timedFetch(target, {
+          method: 'POST',
+          headers: { ...buildCodexHeaders(who, requestHeaders), 'x-codex-turn-metadata': metadata, 'x-codex-beta-features': 'remote_compaction_v2' },
+          body,
+          signal: abort.signal,
+        }, who);
+        // One more try, as the Codex CLI retries: after a refresh for a rejected login, or once for a
+        // server error or a connection that failed.
+        let compacted = await send(activeCreds).catch((err: unknown) => {
+          if (clientGone) throw err;
+          return send(activeCreds);
+        });
+        if (isCodexAuthFailure(compacted.status)) {
+          await compacted.text().catch(() => '');
+          const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose, protectRouteLogin);
+          if (fresh) { activeCreds = fresh; compacted = await send(activeCreds); }
+        } else if (compacted.status >= 500) {
+          await compacted.text().catch(() => '');
+          compacted = await send(activeCreds);
+        }
+        if (!compacted.ok) return fail(compacted.status, `HTTP ${compacted.status} ${(await compacted.text().catch(() => '')).slice(0, 200)}`);
+        // The answer is a summary that only names the stored compaction, in the shape Claude Code reads.
+        const answer = responsesStreamToAnthropicSSE({ requestModel: model });
+        const assembled = createAnthropicMessageAssembler();
+        const emit = (events: unknown[]): void => {
+          for (const ev of events) {
+            const produced = answer.push(ev as ResponsesStreamEvent);
+            if (clientWantsStream) for (const out of produced) put(formatResponsesAnthropicSSE(out));
+            else assembled.push(produced);
+          }
+        };
+        if (clientWantsStream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders, ...splitHeaders() });
+        }
+        emit([{ type: 'response.created', response: { id: 'resp_codex_compaction', model } }]);
+        timeout.streaming();
+        const { id, usage, kept } = await storeNativeCompaction(typed, compacted);
+        console.log(`[dario] codex native compaction ${id} stored with ${kept} typed message(s) beside it; later turns send it in place of the summary`);
+        emit([
+          { type: 'response.output_item.added', output_index: 0, item: { type: 'message' } },
+          { type: 'response.output_text.delta', output_index: 0, delta: nativeCompactionSummary(id) },
+          { type: 'response.output_item.done', output_index: 0, item: { type: 'message' } },
+          { type: 'response.completed', response: { id: 'resp_codex_compaction', model, status: 'completed', output: [], usage } },
+        ]);
+        finished = true;
+        if (clientWantsStream) {
+          for (const out of answer.end()) put(formatResponsesAnthropicSSE(out));
+          res.end();
+        } else {
+          assembled.push(answer.end());
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders, ...splitHeaders() });
+          res.end(JSON.stringify(assembled.message(model)));
+        }
+        report(200, splitResponsesUsage(usage), clientWantsStream, model);
+        return true;
+      } catch (err) {
+        return fail(502, err instanceof Error ? err.message : String(err));
+      }
+    }
     let upstream = await timedFetch(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),
@@ -2328,20 +2418,6 @@ async function forwardToCodexUntracked(
     }
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
-    // Claude Code asking for a summary: the backend's own compaction runs beside it. Claude Code names a
-    // compaction request in a header when CLAUDE_CODE_GATEWAY_HINT_HEADERS is set, and that header alone
-    // decides; the request's wording is never read. The backend is sent what the Codex CLI sends: the
-    // history and a compaction_trigger, with no new message. So the last user message, the turn Claude
-    // Code added to ask for its summary, is left out.
-    const isCompaction = nativeCompaction && req?.headers?.['x-claude-code-request-class'] === 'compaction' && Array.isArray(scrubbed.input);
-    const compactInput = isCompaction ? withoutSummaryTurn(scrubbed.input as unknown[]) : null;
-    if (compactInput) console.log(`[dario] codex native compaction started: ${model} on ${activeCreds.alias}, ${compactInput.length} of ${(scrubbed.input as unknown[]).length} input items (${String(req.headers['x-claude-code-compaction'] ?? 'compaction')})`);
-    const native = compactInput ? startNativeCompaction(compactInput, (input) => fetchImpl(target, {
-      method: 'POST',
-      headers: buildCodexHeaders(activeCreds, requestHeaders),
-      body: JSON.stringify({ ...scrubbed, input }),
-      signal: abort.signal,
-    }), verbose) : null;
 
     // OpenAI shape: one stateful line-in/line-out translator (unchanged).
     // Anthropic shape: parse the typed Responses event stream, then map events
@@ -2373,8 +2449,7 @@ async function forwardToCodexUntracked(
           // guard must withhold to see the stream as unfinished.
           if (midstream && (anthropicFailed || isFailedResponse(r))) midstream.markUpstreamFailed();
         }
-        const pushed = antTranslator!.push(ev);
-        const produced = native ? native.hold(pushed) : pushed;
+        const produced = antTranslator!.push(ev);
         if (!clientWantsStream) antAssembler!.push(produced);
         for (const out of produced) {
           if (clientWantsStream) write(formatResponsesAnthropicSSE(out));
@@ -2461,9 +2536,8 @@ async function forwardToCodexUntracked(
     }
 
     if (isAnthropic) {
-      const closing = native ? await native.release(antTranslator!.end(), !upstreamFailed) : antTranslator!.end();
       if (clientWantsStream) {
-        for (const out of closing) write(formatResponsesAnthropicSSE(out));
+        for (const out of antTranslator!.end()) write(formatResponsesAnthropicSSE(out));
         finished = true;
         await endStream();
       } else {
@@ -2473,7 +2547,7 @@ async function forwardToCodexUntracked(
           ...securityHeaders,
           ...splitHeaders(),
         });
-        antAssembler!.push(closing);
+        antAssembler!.push(antTranslator!.end());
         finished = true;
         res.end(JSON.stringify(antAssembler!.message(model)));
       }
